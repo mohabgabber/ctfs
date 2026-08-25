@@ -1,0 +1,1 @@
+"""Intentionally vulnerable training application."""

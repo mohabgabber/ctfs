@@ -1,0 +1,4 @@
+Northstar Educational CTF Target
+
+Synthetic data and deliberate training weaknesses are present.
+Use only the target scope assigned by the instructor.

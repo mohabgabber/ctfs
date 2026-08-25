@@ -1,0 +1,33 @@
+[Unit]
+Description=Limited CTF purchasing portal
+After=network-online.target postgresql.service
+Wants=network-online.target
+Requires=postgresql.service
+
+[Service]
+Type=simple
+User=www-data
+Group=www-data
+WorkingDirectory=@INSTALL_DIR@/runtime/portal
+EnvironmentFile=/etc/limited-ctf/portal.env
+ExecStartPre=@INSTALL_DIR@/venv/bin/python manage.py seed_lab
+ExecStart=@INSTALL_DIR@/venv/bin/gunicorn ctfportal.wsgi:application --bind 0.0.0.0:8000 --workers 2 --threads 2 --access-logfile - --error-logfile - --timeout 30
+Restart=on-failure
+RestartSec=2
+
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+
+[Install]
+WantedBy=multi-user.target

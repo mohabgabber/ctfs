@@ -1,0 +1,456 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+SELF_PATH="$(readlink -f "${BASH_SOURCE[0]}")"
+SOURCE_DIR="$(cd "$(dirname "$SELF_PATH")" && pwd)"
+
+INSTALL_DIR="/opt/limited-ctf"
+PACKAGE_DIR="$INSTALL_DIR/package"
+RUNTIME_DIR="$INSTALL_DIR/runtime"
+VENV_DIR="$INSTALL_DIR/venv"
+CONFIG_DIR="/etc/limited-ctf"
+STATE_DIR="/var/lib/limited-ctf"
+ROUND_ENV="$CONFIG_DIR/round.env"
+PORTAL_ENV="$CONFIG_DIR/portal.env"
+LAB_CONFIG="$CONFIG_DIR/lab.env"
+ANSWER_KEY="/root/limited-ctf-answer-key.txt"
+UPLOAD_ROOT="/var/www/limited-ctf-upload"
+
+info() { printf '[limited-ctf] %s\n' "$*"; }
+warn() { printf '[limited-ctf] WARNING: %s\n' "$*" >&2; }
+fail() { printf '[limited-ctf] ERROR: %s\n' "$*" >&2; exit 1; }
+
+usage() {
+  cat <<'EOF'
+Limited CTF native Ubuntu controller
+
+Install on a clean, already-isolated disposable Ubuntu VM:
+  sudo bash ./labctl install --student team-01 --round round-01
+
+Round operations after installation:
+  sudo limited-ctf new-round STUDENT_ID [ROUND_ID]
+  sudo limited-ctf reset
+  sudo limited-ctf verify
+  sudo limited-ctf status
+  sudo limited-ctf logs [portal|firewall|apache|ssh]
+  sudo limited-ctf answer-key
+
+The controller assumes that VM/network isolation has already been configured by
+the instructor. It does not alter the hypervisor, cloud firewall, or UFW.
+The --student value is a round label only. This controller does not create,
+modify, or reset operating-system login accounts. Ubuntu packages may provision
+their own standard service identities.
+EOF
+}
+
+require_root() {
+  [[ "$EUID" -eq 0 ]] || fail "Run this command with sudo."
+}
+
+assert_ubuntu() {
+  [[ -r /etc/os-release ]] || fail "Cannot identify the operating system."
+  # shellcheck disable=SC1091
+  . /etc/os-release
+  [[ "${ID:-}" == "ubuntu" ]] || fail "This kit supports Ubuntu only. Detected: ${ID:-unknown}"
+  case "${VERSION_ID:-}" in
+    24.04|26.04) ;;
+    *) warn "Ubuntu ${VERSION_ID:-unknown} is not one of the tested targets (24.04 and 26.04)." ;;
+  esac
+}
+
+assert_identifier() {
+  local label="$1" value="$2"
+  [[ "$value" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$ ]] \
+    || fail "$label must be 1-32 letters, numbers, dots, underscores, or hyphens."
+}
+
+random_hex() {
+  openssl rand -hex "${1:-16}"
+}
+
+new_flag() {
+  printf 'FLAG{%s_%s}' "$1" "$(random_hex 12)"
+}
+
+target_ip() {
+  local address
+  address="$(hostname -I 2>/dev/null | awk '{print $1}')"
+  printf '%s' "${address:-127.0.0.1}"
+}
+
+write_lab_config() {
+  local address
+  address="$(target_ip)"
+  umask 077
+  printf 'LAB_BIND_IP=%s\n' "$address" >"$LAB_CONFIG"
+  chmod 0600 "$LAB_CONFIG"
+}
+
+install_packages() {
+  export DEBIAN_FRONTEND=noninteractive
+  apt-get update
+  apt-get install -y \
+    apache2 \
+    ca-certificates \
+    curl \
+    libapache2-mod-php \
+    openssh-server \
+    openssl \
+    php-cli \
+    postgresql \
+    postgresql-client \
+    python3 \
+    python3-pip \
+    python3-venv \
+    rsync \
+    sudo
+  systemctl enable --now postgresql ssh
+}
+
+copy_package() {
+  install -d -m 0755 "$INSTALL_DIR" "$PACKAGE_DIR"
+  if [[ "$(readlink -f "$SOURCE_DIR")" != "$(readlink -f "$PACKAGE_DIR")" ]]; then
+    rsync -a --delete \
+      --exclude '.git/' \
+      --exclude 'state/' \
+      "$SOURCE_DIR/" "$PACKAGE_DIR/"
+  fi
+  chmod 0755 "$PACKAGE_DIR/labctl"
+  ln -sfn "$PACKAGE_DIR/labctl" /usr/local/sbin/limited-ctf
+}
+
+run_policy_tests() {
+  PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover \
+    --start-directory "$PACKAGE_DIR/tests" \
+    --pattern 'test_account_policy.py'
+}
+
+ensure_database() {
+  systemctl start postgresql
+  # This is a PostgreSQL role matching the existing www-data OS service identity,
+  # not a new operating-system account.
+  if ! runuser -u postgres -- psql -tAc "SELECT 1 FROM pg_roles WHERE rolname='www-data'" | grep -qx 1; then
+    runuser -u postgres -- psql --set=ON_ERROR_STOP=1 \
+      --command='CREATE ROLE "www-data" LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE'
+  fi
+  if ! runuser -u postgres -- psql -tAc "SELECT 1 FROM pg_database WHERE datname='ctfportal'" | grep -qx 1; then
+    runuser -u postgres -- createdb --owner="www-data" ctfportal
+  else
+    if runuser -u postgres -- psql -tAc "SELECT 1 FROM pg_roles WHERE rolname='ctfportal'" | grep -qx 1; then
+      runuser -u postgres -- psql --dbname=ctfportal --set=ON_ERROR_STOP=1 \
+        --command='REASSIGN OWNED BY ctfportal TO "www-data"'
+    fi
+    runuser -u postgres -- psql --dbname=postgres --set=ON_ERROR_STOP=1 \
+      --command='ALTER DATABASE ctfportal OWNER TO "www-data"'
+  fi
+  runuser -u postgres -- psql --dbname=ctfportal --set=ON_ERROR_STOP=1 \
+    --command='ALTER SCHEMA public OWNER TO "www-data"'
+}
+
+ensure_python_runtime() {
+  if [[ ! -x "$VENV_DIR/bin/python" ]]; then
+    python3 -m venv "$VENV_DIR"
+  fi
+  "$VENV_DIR/bin/pip" install --disable-pip-version-check --no-cache-dir \
+    --requirement "$PACKAGE_DIR/portal/requirements.txt"
+}
+
+sync_runtime_sources() {
+  install -d -m 0755 "$RUNTIME_DIR"
+
+  install -d -m 0750 -o root -g www-data "$RUNTIME_DIR/portal"
+  rsync -a --delete "$PACKAGE_DIR/portal/" "$RUNTIME_DIR/portal/"
+  chown -R root:www-data "$RUNTIME_DIR/portal"
+  find "$RUNTIME_DIR/portal" -type d -exec chmod 0750 {} +
+  find "$RUNTIME_DIR/portal" -type f -exec chmod 0640 {} +
+
+  install -d -m 0755 "$RUNTIME_DIR/firewall-console"
+  rsync -a --delete "$PACKAGE_DIR/firewall-console/" "$RUNTIME_DIR/firewall-console/"
+  chown -R root:root "$RUNTIME_DIR/firewall-console"
+  find "$RUNTIME_DIR/firewall-console" -type d -exec chmod 0755 {} +
+  find "$RUNTIME_DIR/firewall-console" -type f -exec chmod 0644 {} +
+
+  install -d -m 0755 -o root -g www-data "$UPLOAD_ROOT"
+  install -m 0644 -o root -g www-data "$PACKAGE_DIR/upload/index.php" "$UPLOAD_ROOT/index.php"
+  install -d -m 0770 -o www-data -g www-data "$UPLOAD_ROOT/uploads"
+  find "$UPLOAD_ROOT/uploads" -mindepth 1 -depth -delete
+
+  local php_version
+  php_version="$(php -r 'echo PHP_MAJOR_VERSION.".".PHP_MINOR_VERSION;')"
+  install -m 0644 "$PACKAGE_DIR/upload/php.ini" "/etc/php/$php_version/apache2/conf.d/99-limited-ctf.ini"
+}
+
+render_file() {
+  local source="$1" destination="$2" mode="$3"
+  local temporary
+  temporary="$(mktemp)"
+  sed -e "s|@INSTALL_DIR@|$INSTALL_DIR|g" "$source" >"$temporary"
+  install -m "$mode" "$temporary" "$destination"
+  rm -f "$temporary"
+}
+
+render_service_configuration() {
+  render_file \
+    "$PACKAGE_DIR/templates/limited-ctf-portal.service.in" \
+    /etc/systemd/system/limited-ctf-portal.service \
+    0644
+  render_file \
+    "$PACKAGE_DIR/templates/limited-ctf-firewall.service.in" \
+    /etc/systemd/system/limited-ctf-firewall.service \
+    0644
+  install -m 0644 \
+    "$PACKAGE_DIR/templates/limited-ctf-upload.conf" \
+    /etc/apache2/sites-available/limited-ctf-upload.conf
+
+  if [[ ! -f "$STATE_DIR/backups/apache2-ports.conf" ]]; then
+    install -d -m 0700 "$STATE_DIR/backups"
+    cp -a /etc/apache2/ports.conf "$STATE_DIR/backups/apache2-ports.conf"
+  fi
+  printf '# Managed by limited-ctf on a disposable VM.\nListen 8080\n' >/etc/apache2/ports.conf
+  chmod 0644 /etc/apache2/ports.conf
+
+  a2dissite 000-default >/dev/null 2>&1 || true
+  a2dissite default-ssl >/dev/null 2>&1 || true
+  a2ensite limited-ctf-upload >/dev/null
+
+  local php_version
+  php_version="$(php -r 'echo PHP_MAJOR_VERSION.".".PHP_MINOR_VERSION;')"
+  a2enmod "php$php_version" >/dev/null 2>&1 || true
+
+  install -d -m 0755 /etc/ssh/sshd_config.d
+  install -m 0644 "$PACKAGE_DIR/templates/05-limited-ctf.conf" /etc/ssh/sshd_config.d/05-limited-ctf.conf
+  install -m 0644 "$PACKAGE_DIR/templates/ssh-banner.txt" "$CONFIG_DIR/ssh-banner"
+  install -m 0644 "$PACKAGE_DIR/templates/Readme.txt" /root/Readme.txt
+
+  # Remove the exact sudoers fragment created by legacy releases. User accounts
+  # are deliberately left untouched because their provenance cannot be proven.
+  if [[ -e /etc/sudoers.d/limited-ctf-student ]]; then
+    rm -f -- /etc/sudoers.d/limited-ctf-student
+  fi
+
+  apache2ctl configtest >/dev/null
+  sshd -t
+  local sshd_effective permit_root_login password_authentication
+  sshd_effective="$(sshd -T)"
+  permit_root_login="$(awk '$1 == "permitrootlogin" {print $2}' <<<"$sshd_effective")"
+  password_authentication="$(awk '$1 == "passwordauthentication" {print $2}' <<<"$sshd_effective")"
+  [[ "$permit_root_login" == "yes" ]] \
+    || fail "Effective SSH policy is PermitRootLogin $permit_root_login; expected yes."
+  [[ "$password_authentication" == "yes" ]] \
+    || fail "Effective SSH policy is PasswordAuthentication $password_authentication; expected yes."
+  systemctl daemon-reload
+}
+
+ensure_tls_certificate() {
+  if [[ ! -s "$CONFIG_DIR/firewall.key" || ! -s "$CONFIG_DIR/firewall.crt" ]]; then
+    openssl req -x509 -newkey rsa:2048 -nodes -days 3650 \
+      -keyout "$CONFIG_DIR/firewall.key" \
+      -out "$CONFIG_DIR/firewall.crt" \
+      -subj '/CN=legacy-firewall.training' >/dev/null 2>&1
+  fi
+  chmod 0600 "$CONFIG_DIR/firewall.key"
+  chmod 0644 "$CONFIG_DIR/firewall.crt"
+}
+
+load_round_env() {
+  [[ -r "$ROUND_ENV" ]] || fail "No round has been generated. Run the install or new-round command first."
+  # shellcheck disable=SC1090
+  . "$ROUND_ENV"
+}
+
+write_round_env() {
+  local student_id="$1" round_id="$2"
+  local django_secret
+  local flag_sqli flag_idor flag_upload flag_firewall
+
+  django_secret="$(random_hex 32)"
+  flag_sqli="$(new_flag sqli)"
+  flag_idor="$(new_flag idor)"
+  flag_upload="$(new_flag upload)"
+  flag_firewall="$(new_flag firewall)"
+
+  umask 077
+  {
+    printf 'STUDENT_ID=%s\n' "$student_id"
+    printf 'ROUND_ID=%s\n' "$round_id"
+    printf 'DJANGO_SECRET_KEY=%s\n' "$django_secret"
+    printf 'FLAG_SQLI=%s\n' "$flag_sqli"
+    printf 'FLAG_IDOR=%s\n' "$flag_idor"
+    printf 'FLAG_UPLOAD=%s\n' "$flag_upload"
+    printf 'FLAG_FIREWALL=%s\n' "$flag_firewall"
+  } >"$ROUND_ENV"
+  chmod 0600 "$ROUND_ENV"
+}
+
+write_flag_file() {
+  local path="$1" owner="$2" group="$3" mode="$4" value="$5"
+  printf '%s\n' "$value" >"$path"
+  chown "$owner:$group" "$path"
+  chmod "$mode" "$path"
+}
+
+apply_round_state() {
+  load_round_env
+
+  write_flag_file /root/firewall_flag.txt root root 0400 "$FLAG_FIREWALL"
+  write_flag_file "$STATE_DIR/upload_flag.txt" root www-data 0640 "$FLAG_UPLOAD"
+
+  umask 077
+  {
+    printf 'DJANGO_SECRET_KEY=%s\n' "$DJANGO_SECRET_KEY"
+    printf 'DATABASE_NAME=ctfportal\n'
+    printf 'DATABASE_USER=www-data\n'
+    printf 'DATABASE_PASSWORD=\n'
+    printf 'DATABASE_HOST=/var/run/postgresql\n'
+    printf 'FLAG_SQLI=%s\n' "$FLAG_SQLI"
+    printf 'FLAG_IDOR=%s\n' "$FLAG_IDOR"
+  } >"$PORTAL_ENV"
+  chown root:www-data "$PORTAL_ENV"
+  chmod 0640 "$PORTAL_ENV"
+
+  local address
+  address="$(target_ip)"
+  {
+    printf 'Limited CTF answer key\n'
+    printf 'Student: %s\nRound: %s\nSuggested target IP: %s\n\n' "$STUDENT_ID" "$ROUND_ID" "$address"
+    printf 'SQL injection flag: %s\n' "$FLAG_SQLI"
+    printf 'IDOR flag: %s\n' "$FLAG_IDOR"
+    printf 'Executable-upload flag: %s\n' "$FLAG_UPLOAD"
+    printf 'Legacy firewall flag: %s\n\n' "$FLAG_FIREWALL"
+    printf 'Portal: http://%s:8000/\n' "$address"
+    printf 'Upload service: http://%s:8080/\n' "$address"
+    printf 'Legacy firewall console: https://%s:10000/\n' "$address"
+  } >"$ANSWER_KEY"
+  chmod 0600 "$ANSWER_KEY"
+}
+
+restart_lab_services() {
+  apache2ctl configtest >/dev/null
+  sshd -t
+  systemctl daemon-reload
+  systemctl enable limited-ctf-portal limited-ctf-firewall apache2 ssh postgresql >/dev/null
+  systemctl restart postgresql
+  systemctl restart limited-ctf-portal
+  systemctl restart limited-ctf-firewall
+  systemctl restart apache2
+  systemctl restart ssh
+}
+
+reset_to_baseline() {
+  run_policy_tests
+  sync_runtime_sources
+  render_service_configuration
+  apply_round_state
+  restart_lab_services
+}
+
+run_verify() {
+  load_round_env
+  write_lab_config
+  python3 "$PACKAGE_DIR/instructor/verify_routes.py" \
+    --lab-config "$LAB_CONFIG" \
+    --round-env "$ROUND_ENV"
+}
+
+cmd_install() {
+  require_root
+  assert_ubuntu
+
+  local student_id="team-01" round_id="round-01"
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --student) student_id="${2:-}"; shift 2 ;;
+      --round) round_id="${2:-}"; shift 2 ;;
+      *) fail "Unknown install argument: $1" ;;
+    esac
+  done
+  assert_identifier STUDENT_ID "$student_id"
+  assert_identifier ROUND_ID "$round_id"
+
+  info "Installing native Ubuntu packages."
+  install_packages
+  copy_package
+  run_policy_tests
+  install -d -m 0700 "$CONFIG_DIR"
+  install -d -m 0751 -o root -g root "$STATE_DIR"
+  ensure_database
+  ensure_python_runtime
+  ensure_tls_certificate
+  sync_runtime_sources
+  render_service_configuration
+  write_round_env "$student_id" "$round_id"
+  apply_round_state
+  restart_lab_services
+  sleep 3
+  run_verify
+
+  info "Installation complete. Instructor key: $ANSWER_KEY"
+  warn "Keep this VM on the isolated training network. The lab intentionally exposes vulnerable services."
+}
+
+cmd_new_round() {
+  require_root
+  [[ -d "$PACKAGE_DIR" ]] || fail "The lab is not installed."
+  [[ $# -ge 1 && $# -le 2 ]] || fail "Usage: sudo limited-ctf new-round STUDENT_ID [ROUND_ID]"
+  local student_id="$1" round_id="${2:-round-$(date -u +%Y%m%dT%H%M%SZ)}"
+  assert_identifier STUDENT_ID "$student_id"
+  assert_identifier ROUND_ID "$round_id"
+  write_round_env "$student_id" "$round_id"
+  reset_to_baseline
+  sleep 3
+  run_verify
+  info "Fresh round created. Instructor key: $ANSWER_KEY"
+}
+
+cmd_reset() {
+  require_root
+  load_round_env
+  info "Restoring the current round from the packaged baseline."
+  reset_to_baseline
+  sleep 3
+  run_verify
+}
+
+cmd_verify() {
+  require_root
+  run_verify
+}
+
+cmd_status() {
+  require_root
+  systemctl --no-pager --full status \
+    limited-ctf-portal limited-ctf-firewall apache2 ssh postgresql || true
+}
+
+cmd_logs() {
+  require_root
+  local target="${1:-all}"
+  case "$target" in
+    portal) journalctl -u limited-ctf-portal -n 100 --no-pager ;;
+    firewall) journalctl -u limited-ctf-firewall -n 100 --no-pager ;;
+    apache) journalctl -u apache2 -n 100 --no-pager ;;
+    ssh) journalctl -u ssh -n 100 --no-pager ;;
+    all) journalctl -u limited-ctf-portal -u limited-ctf-firewall -u apache2 -u ssh -n 200 --no-pager ;;
+    *) fail "Unknown log target: $target" ;;
+  esac
+}
+
+cmd_answer_key() {
+  require_root
+  [[ -r "$ANSWER_KEY" ]] || fail "No answer key exists."
+  cat "$ANSWER_KEY"
+}
+
+command="${1:-help}"
+shift || true
+case "$command" in
+  install) cmd_install "$@" ;;
+  new-round) cmd_new_round "$@" ;;
+  reset) cmd_reset "$@" ;;
+  verify) cmd_verify "$@" ;;
+  status|services) cmd_status "$@" ;;
+  logs) cmd_logs "$@" ;;
+  answer-key) cmd_answer_key "$@" ;;
+  help|-h|--help) usage ;;
+  *) usage; fail "Unknown command: $command" ;;
+esac

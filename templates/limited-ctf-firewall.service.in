@@ -1,0 +1,32 @@
+[Unit]
+Description=Limited CTF legacy firewall management console
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=root
+Group=root
+WorkingDirectory=@INSTALL_DIR@/runtime/firewall-console
+ExecStart=/usr/bin/python3 @INSTALL_DIR@/runtime/firewall-console/server.py --host 0.0.0.0 --port 10000 --cert /etc/limited-ctf/firewall.crt --key /etc/limited-ctf/firewall.key
+Restart=on-failure
+RestartSec=2
+
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=read-only
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+ProtectKernelLogs=true
+ProtectClock=true
+RestrictSUIDSGID=true
+LockPersonality=true
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+
+[Install]
+WantedBy=multi-user.target
